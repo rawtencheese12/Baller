@@ -1,5 +1,4 @@
 import {
-    SlashCommandBuilder,
     PermissionFlagsBits,
     ActionRowBuilder,
     StringSelectMenuBuilder,
@@ -17,20 +16,17 @@ import {
     LabelBuilder,
     RadioGroupBuilder,
     FileUploadBuilder,
-    RoleSelectMenuBuilder,
 } from 'discord.js';
-import { InteractionHelper } from '../../utils/interactionHelper.js';
-import { successEmbed, buildUserErrorEmbed } from '../../utils/embeds.js';
-import { logger } from '../../utils/logger.js';
-import { TitanBotError, replyUserError, ErrorTypes } from '../../utils/errorHandler.js';
-import { getColor } from '../../config/bot.js';
+import { InteractionHelper } from '../../../utils/interactionHelper.js';
+import { successEmbed, buildUserErrorEmbed } from '../../../utils/embeds.js';
+import { logger } from '../../../utils/logger.js';
+import { TitanBotError, replyUserError, ErrorTypes } from '../../../utils/errorHandler.js';
+import { getColor } from '../../../config/bot.js';
 import {
-    canManageEmbedPermissions,
     memberCanUseEmbeds,
     getEmbedAccess,
-    setEmbedRoleIds,
-} from '../../services/embedPermissionService.js';
-import { readUploadedImage, imageUrl, imageFiles } from '../../utils/embedImages.js';
+} from '../../../services/embedPermissionService.js';
+import { readUploadedImage, imageUrl, imageFiles } from '../../../utils/embedImages.js';
 
 const MAX_FIELDS = 25;
 const IDLE_TIMEOUT = 900_000; 
@@ -218,16 +214,6 @@ function buildMainMenu(state) {
             .setStyle(ButtonStyle.Danger)
             .setEmoji('🗑️'),
     );
-
-    if (state.canManagePermissions) {
-        tertiaryRow.addComponents(
-            new ButtonBuilder()
-                .setCustomId('eb_main_permissions')
-                .setLabel('Permissions')
-                .setStyle(ButtonStyle.Secondary)
-                .setEmoji('🔒'),
-        );
-    }
 
     return [primaryRow, secondaryRow, tertiaryRow];
 }
@@ -1129,87 +1115,7 @@ async function handleJsonExport(selectInteraction, rootInteraction, state) {
     }
 }
 
-function buildPermissionsPanel(guild, { roleIds, minRoleId }) {
-    const existing = roleIds.filter(id => guild.roles.cache.has(id));
-
-    let rule = 'Members with **Manage Messages** can use the embed builder.';
-    if (roleIds.length) {
-        rule = existing.length
-            ? `Only members with one of these roles can use the embed builder: ${existing.map(id => `<@&${id}>`).join(', ')}`
-            : 'The chosen roles were deleted, so only server managers can use the embed builder.';
-    } else if (minRoleId) {
-        rule = guild.roles.cache.has(minRoleId)
-            ? `Members whose highest role is <@&${minRoleId}> or above can use the embed builder.`
-            : 'The chosen role was deleted, so only server managers can use the embed builder.';
-    }
-
-    const roleSelect = new RoleSelectMenuBuilder()
-        .setCustomId('eb_perm_roles')
-        .setPlaceholder('Choose the allowed roles...')
-        .setMinValues(1)
-        .setMaxValues(25)
-        .setDefaultRoles(existing);
-
-    return {
-        embeds: [
-            new EmbedBuilder()
-                .setTitle('Embed Permissions')
-                .setDescription(`${rule}\n\nMembers with **Manage Server** always have access.`)
-                .setColor(getColor('info')),
-        ],
-        components: [
-            new ActionRowBuilder().addComponents(roleSelect),
-            new ActionRowBuilder().addComponents(
-                new ButtonBuilder()
-                    .setCustomId('eb_perm_clear')
-                    .setLabel('Remove Role Restriction')
-                    .setStyle(ButtonStyle.Secondary)
-                    .setDisabled(!roleIds.length && !minRoleId),
-            ),
-        ],
-    };
-}
-
-async function handlePermissions(buttonInteraction) {
-    await buttonInteraction.deferUpdate();
-    const { client, guild } = buttonInteraction;
-
-    const panel = await buttonInteraction.followUp({
-        ...buildPermissionsPanel(guild, await getEmbedAccess(client, guild.id)),
-        flags: MessageFlags.Ephemeral,
-    });
-
-    const collector = panel.createMessageComponentCollector({
-        filter: i => i.user.id === buttonInteraction.user.id,
-        time: 120_000,
-    });
-
-    collector.on('collect', async i => {
-        try {
-            await i.deferUpdate();
-            if (!canManageEmbedPermissions(i.member)) return;
-
-            const roleIds = i.customId === 'eb_perm_roles' ? [...i.values] : [];
-            await setEmbedRoleIds(client, guild.id, roleIds);
-            await i.editReply(buildPermissionsPanel(guild, { roleIds, minRoleId: null }));
-        } catch (error) {
-            logger.error('Embed permissions update failed:', error);
-            await showError(i, {
-                type: ErrorTypes.CONFIGURATION,
-                message: 'The permission setting could not be saved.',
-            }).catch(() => {});
-        }
-    });
-}
-
 export default {
-    slashOnly: true,
-    data: new SlashCommandBuilder()
-        .setName('embedbuilder')
-        .setDescription('Build and post a fully custom embed with live preview')
-        // Access is checked in execute(): a Discord-level default would hide the command from the allowed roles.
-        .setDMPermission(false),
-
     async execute(interaction) {
         try {
             const deferSuccess = await InteractionHelper.safeDefer(interaction, {
@@ -1229,7 +1135,6 @@ export default {
             }
 
             const state = {
-                canManagePermissions: canManageEmbedPermissions(interaction.member),
                 title:       null,
                 description: null,
                 color:       null,
@@ -1310,14 +1215,11 @@ export default {
                             await ci.deferUpdate();
                             await refreshDashboard(interaction, state);
                             break;
-                        case 'eb_main_permissions':
-                            await handlePermissions(ci);
-                            break;
                         default:
                             await ci.deferUpdate();
                     }
                 } catch (error) {
-                    logger.error('Error in embedbuilder collector:', error);
+                    logger.error('Error in embed builder collector:', error);
                     const msg =
                         error instanceof TitanBotError
                             ? error.userMessage || 'An error occurred.'
@@ -1337,9 +1239,9 @@ export default {
             });
         } catch (error) {
             if (error instanceof TitanBotError) throw error;
-            logger.error('Unexpected error in embedbuilder:', error);
+            logger.error('Unexpected error in embed builder:', error);
             throw new TitanBotError(
-                `embedbuilder failed: ${error.message}`,
+                `embed builder failed: ${error.message}`,
                 ErrorTypes.UNKNOWN,
                 'Failed to open the embed builder.',
             );

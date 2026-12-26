@@ -6,7 +6,7 @@
 export const SLASH_ONLY_COMMANDS = new Set([
   'configwizard',
   'help',
-  'embedbuilder',
+  'embed',
   'wipedata',
   'apply',
 ]);
