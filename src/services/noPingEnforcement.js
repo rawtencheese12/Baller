@@ -39,7 +39,11 @@ export async function enforceNoPing(message, client) {
     const roles = blocked.map((id) => `<@&${id}>`).join(', ');
     const custom = await getNoPingMessage(client, message.guild.id);
     const payload = custom.enabled
-      ? buildCustomMessage(custom, message.author.id, roles)
+      ? buildCustomMessage(
+        custom,
+        message.author.id,
+        blocked.map((id) => message.guild.roles.cache.get(id).name),
+      )
       : {
         content: `<@${message.author.id}>`,
         embeds: [createEmbed({

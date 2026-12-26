@@ -90,12 +90,13 @@ export async function updateNoPingMessage(client, guildId, changes) {
 }
 
 /**
- * The custom message as a Discord payload. `{user}` and `{role}` are filled in.
+ * The custom message as a Discord payload. `{user}` is a mention and `{role}`
+ * is plain role names, so the role is never mentioned.
  * Only the author can be notified, and only when pingUser is on.
  */
-export function buildCustomMessage({ text, pingUser }, userId, roles) {
+export function buildCustomMessage({ text, pingUser }, userId, roleNames) {
   const mention = `<@${userId}>`;
-  let content = text.replaceAll('{user}', () => mention).replaceAll('{role}', () => roles);
+  let content = text.replaceAll('{user}', () => mention).replaceAll('{role}', () => roleNames.join(', '));
   // A ping needs a mention in the text, so add one if the message has none.
   if (pingUser && !content.includes(mention)) content = `${mention} ${content}`;
   return {
