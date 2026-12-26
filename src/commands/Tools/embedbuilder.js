@@ -16,28 +16,37 @@ import {
     EmbedBuilder,
     LabelBuilder,
     RadioGroupBuilder,
+    FileUploadBuilder,
+    RoleSelectMenuBuilder,
 } from 'discord.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
-import { successEmbed } from '../../utils/embeds.js';
+import { successEmbed, buildUserErrorEmbed } from '../../utils/embeds.js';
 import { logger } from '../../utils/logger.js';
 import { TitanBotError, replyUserError, ErrorTypes } from '../../utils/errorHandler.js';
 import { getColor } from '../../config/bot.js';
+import {
+    canManageEmbedPermissions,
+    memberCanUseEmbeds,
+    getEmbedMinRoleId,
+    setEmbedMinRoleId,
+} from '../../services/embedPermissionService.js';
+import { readUploadedImage, imageUrl, imageFiles } from '../../utils/embedImages.js';
 
 const MAX_FIELDS = 25;
 const IDLE_TIMEOUT = 900_000; 
 
 const COLOR_PRESETS = [
-    { label: 'Primary (Blue)',        value: '#336699', emoji: '' },
-    { label: 'Success (Green)',       value: '#57F287', emoji: '' },
-    { label: 'Error (Red)',           value: '#ED4245', emoji: '' },
-    { label: 'Warning (Yellow)',      value: '#FEE75C', emoji: '' },
-    { label: 'Info (Bright Blue)',    value: '#3498DB', emoji: '' },
-    { label: 'Blurple (Discord)',     value: '#5865F2', emoji: '' },
-    { label: 'Fuchsia',              value: '#EB459E', emoji: '' },
-    { label: 'Gold',                  value: '#F1C40F', emoji: '' },
-    { label: 'White',                 value: '#FFFFFF', emoji: '' },
-    { label: 'Dark',                  value: '#202225', emoji: '' },
-    { label: 'Custom Hex...',         value: '__custom__', emoji: '' },
+    { label: 'Primary (Blue)',        value: '#336699' },
+    { label: 'Success (Green)',       value: '#57F287' },
+    { label: 'Error (Red)',           value: '#ED4245' },
+    { label: 'Warning (Yellow)',      value: '#FEE75C' },
+    { label: 'Info (Bright Blue)',    value: '#3498DB' },
+    { label: 'Blurple (Discord)',     value: '#5865F2' },
+    { label: 'Fuchsia',              value: '#EB459E' },
+    { label: 'Gold',                  value: '#F1C40F' },
+    { label: 'White',                 value: '#FFFFFF' },
+    { label: 'Dark',                  value: '#202225' },
+    { label: 'Custom Hex...',         value: '__custom__' },
 ];
 
 function isValidUrl(str) {
@@ -49,8 +58,12 @@ function isValidUrl(str) {
     }
 }
 
-function isValidHex(str) {
-    return /^#[0-9A-Fa-f]{6}$/.test(str);
+/** Accepts #RRGGBB, RRGGBB, #RGB or RGB. Returns '#RRGGBB' or null. */
+function normalizeHex(str) {
+    const match = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(str.trim());
+    if (!match) return null;
+    const hex = match[1].length === 3 ? match[1].replace(/./g, '$&$&') : match[1];
+    return `#${hex.toUpperCase()}`;
 }
 
 function resolveEmbedColor(value) {
@@ -63,6 +76,17 @@ function resolveEmbedColor(value) {
         // ignore invalid value and fall through to primary
     }
     return getColor('primary');
+}
+
+/** Sends an error as its own private message, so it never overwrites the builder panel. */
+async function showError(interaction, { type, message }) {
+    if (!interaction.deferred && !interaction.replied) {
+        return replyUserError(interaction, { type, message });
+    }
+    return interaction.followUp({
+        embeds: [buildUserErrorEmbed(type, message)],
+        flags: MessageFlags.Ephemeral,
+    });
 }
 
 function buildPreviewEmbed(state) {
@@ -86,8 +110,8 @@ function buildPreviewEmbed(state) {
         embed.setFooter(obj);
     }
 
-    if (state.thumbnail && isValidUrl(state.thumbnail)) embed.setThumbnail(state.thumbnail);
-    if (state.image     && isValidUrl(state.image))     embed.setImage(state.image);
+    if (state.thumbnail) embed.setThumbnail(imageUrl(state.thumbnail));
+    if (state.image)     embed.setImage(imageUrl(state.image));
     if (state.timestamp) embed.setTimestamp();
 
     if (state.fields.length > 0) embed.addFields(state.fields.slice(0, 25));
@@ -195,6 +219,16 @@ function buildMainMenu(state) {
             .setEmoji('🗑️'),
     );
 
+    if (state.canManagePermissions) {
+        tertiaryRow.addComponents(
+            new ButtonBuilder()
+                .setCustomId('eb_main_permissions')
+                .setLabel('Permissions')
+                .setStyle(ButtonStyle.Secondary)
+                .setEmoji('🔒'),
+        );
+    }
+
     return [primaryRow, secondaryRow, tertiaryRow];
 }
 
@@ -202,6 +236,8 @@ async function refreshDashboard(interaction, state) {
     return await InteractionHelper.safeEditReply(interaction, {
         embeds: [buildPreviewEmbed(state), buildDashboardEmbed(state)],
         components: buildMainMenu(state),
+        files: imageFiles(state.thumbnail, state.image),
+        attachments: [], // drop the previous uploads so they are not duplicated
     });
 }
 
@@ -263,8 +299,7 @@ async function handleSetColor(selectInteraction, rootInteraction, state) {
                 new StringSelectMenuOptionBuilder()
                     .setLabel(c.label)
                     .setValue(c.value)
-                    .setEmoji(c.emoji)
-                    .setDescription(c.value !== '__custom__' ? c.value : 'Enter your own #RRGGBB value'),
+                    .setDescription(c.value !== '__custom__' ? c.value : 'Enter your own hex code'),
             ),
         );
 
@@ -303,9 +338,9 @@ async function handleSetColor(selectInteraction, rootInteraction, state) {
                             .setCustomId('hex_value')
                             .setLabel('Hex Color Code')
                             .setStyle(TextInputStyle.Short)
-                            .setPlaceholder('#5865F2')
+                            .setPlaceholder('#5865F2 or 5865F2')
                             .setMaxLength(7)
-                            .setMinLength(7)
+                            .setMinLength(3)
                             .setRequired(true),
                     ),
                 );
@@ -323,11 +358,12 @@ async function handleSetColor(selectInteraction, rootInteraction, state) {
 
             if (!hexSubmit) return;
 
-            const hex = hexSubmit.fields.getTextInputValue('hex_value').trim();
-            if (!isValidHex(hex)) {
-                await replyUserError(hexSubmit, {
+            const input = hexSubmit.fields.getTextInputValue('hex_value').trim();
+            const hex = normalizeHex(input);
+            if (!hex) {
+                await showError(hexSubmit, {
                     type: ErrorTypes.USER_INPUT,
-                    message: `\`${hex}\` is not a valid hex color. Use the format \`#RRGGBB\` (e.g. \`#5865F2\`).`,
+                    message: `\`${input}\` is not a valid hex color. Use a code like \`#5865F2\`.`,
                 });
                 return;
             }
@@ -398,14 +434,14 @@ async function handleSetAuthor(selectInteraction, rootInteraction, state) {
     const url     = submitted.fields.getTextInputValue('author_url').trim();
 
     if (iconUrl && !isValidUrl(iconUrl)) {
-        await replyUserError(submitted, {
+        await showError(submitted, {
             type: ErrorTypes.USER_INPUT,
             message: 'Author icon URL must be a valid `https://` URL.',
         });
         return;
     }
     if (url && !isValidUrl(url)) {
-        await replyUserError(submitted, {
+        await showError(submitted, {
             type: ErrorTypes.USER_INPUT,
             message: 'Author link URL must be a valid `https://` URL.',
         });
@@ -460,7 +496,7 @@ async function handleSetFooter(selectInteraction, rootInteraction, state) {
     const iconUrl = submitted.fields.getTextInputValue('footer_icon').trim();
 
     if (iconUrl && !isValidUrl(iconUrl)) {
-        await replyUserError(submitted, {
+        await showError(submitted, {
             type: ErrorTypes.USER_INPUT,
             message: 'Footer icon URL must be a valid `https://` URL.',
         });
@@ -471,6 +507,11 @@ async function handleSetFooter(selectInteraction, rootInteraction, state) {
 
     await submitted.deferUpdate().catch(() => {});
     await refreshDashboard(rootInteraction, state);
+}
+
+function describeImage(image) {
+    if (!image) return '`Not set`';
+    return typeof image === 'string' ? `[View](${image})` : 'Uploaded file';
 }
 
 async function handleSetImages(selectInteraction, rootInteraction, state) {
@@ -508,8 +549,8 @@ async function handleSetImages(selectInteraction, rootInteraction, state) {
                 .setTitle('Set Images')
                 .setDescription('Choose which image to set or remove.')
                 .addFields(
-                    { name: 'Thumbnail',    value: state.thumbnail ? `[View](${state.thumbnail})` : '`Not set`', inline: true },
-                    { name: 'Large Image',  value: state.image     ? `[View](${state.image})`     : '`Not set`', inline: true },
+                    { name: 'Thumbnail',    value: describeImage(state.thumbnail), inline: true },
+                    { name: 'Large Image',  value: describeImage(state.image), inline: true },
                 )
                 .setColor(getColor('info')),
         ],
@@ -544,47 +585,75 @@ async function handleSetImages(selectInteraction, rootInteraction, state) {
 
         const isThumb = pick === 'set_thumbnail';
 
-        const urlModal = new ModalBuilder()
-            .setCustomId('eb_image_url')
+        const current = isThumb ? state.thumbnail : state.image;
+        const urlInput = new TextInputBuilder()
+            .setCustomId('image_url')
+            .setStyle(TextInputStyle.Short)
+            .setRequired(false)
+            .setPlaceholder('https://example.com/image.png');
+        if (typeof current === 'string') urlInput.setValue(current);
+
+        const imageModal = new ModalBuilder()
+            .setCustomId('eb_image')
             .setTitle(isThumb ? 'Set Thumbnail' : 'Set Large Image')
-            .addComponents(
-                new ActionRowBuilder().addComponents(
-                    new TextInputBuilder()
-                        .setCustomId('image_url')
-                        .setLabel('Image URL')
-                        .setStyle(TextInputStyle.Short)
-                        .setValue(isThumb ? (state.thumbnail || '') : (state.image || ''))
-                        .setRequired(true)
-                        .setPlaceholder('https://example.com/image.png'),
-                ),
+            .addLabelComponents(
+                new LabelBuilder()
+                    .setLabel('Upload an image')
+                    .setDescription('PNG, JPG or WEBP, up to 8 MB')
+                    .setFileUploadComponent(
+                        new FileUploadBuilder()
+                            .setCustomId('image_file')
+                            .setRequired(false)
+                            .setMaxValues(1),
+                    ),
+                new LabelBuilder()
+                    .setLabel('Or paste an image URL')
+                    .setTextInputComponent(urlInput),
             );
 
-        const shown = await InteractionHelper.safeShowModal(imgInter, urlModal);
+        const shown = await InteractionHelper.safeShowModal(imgInter, imageModal);
         if (!shown) return;
 
         const submitted = await imgInter
             .awaitModalSubmit({
                 filter: i =>
-                    i.customId === 'eb_image_url' && i.user.id === imgInter.user.id,
-                time: 60_000,
+                    i.customId === 'eb_image' && i.user.id === imgInter.user.id,
+                time: 180_000,
             })
             .catch(() => null);
 
         if (!submitted) return;
 
+        // Acknowledge first: downloading the file can take longer than Discord's 3 seconds.
+        await submitted.deferUpdate().catch(() => {});
+
+        const upload = submitted.fields.getUploadedFiles('image_file')?.first();
         const url = submitted.fields.getTextInputValue('image_url').trim();
-        if (!isValidUrl(url)) {
-            await replyUserError(submitted, {
-                type: ErrorTypes.USER_INPUT,
-                message: 'Image URL must be a valid `https://` link to a publicly accessible image.',
-            });
+        let next;
+
+        if (upload) {
+            const result = await readUploadedImage(upload, isThumb ? 'thumbnail' : 'banner');
+            if (result.error) {
+                await showError(submitted, { type: ErrorTypes.USER_INPUT, message: result.error });
+                return;
+            }
+            next = result.image;
+        } else if (url) {
+            if (!isValidUrl(url)) {
+                await showError(submitted, {
+                    type: ErrorTypes.USER_INPUT,
+                    message: 'Image URL must be a valid `https://` link to a publicly accessible image.',
+                });
+                return;
+            }
+            next = url;
+        } else {
             return;
         }
 
-        if (isThumb) state.thumbnail = url;
-        else         state.image     = url;
+        if (isThumb) state.thumbnail = next;
+        else         state.image     = next;
 
-        await submitted.deferUpdate().catch(() => {});
         await refreshDashboard(rootInteraction, state);
         } catch (error) {
             logger.warn('Embed builder image picker interaction failed:', error.message);
@@ -595,7 +664,7 @@ async function handleSetImages(selectInteraction, rootInteraction, state) {
 async function handleAddField(selectInteraction, rootInteraction, state) {
     if (state.fields.length >= MAX_FIELDS) {
         await selectInteraction.deferUpdate();
-        await replyUserError(selectInteraction, {
+        await showError(selectInteraction, {
             type: ErrorTypes.VALIDATION,
             message: `Embeds can have a maximum of ${MAX_FIELDS} fields.`,
         });
@@ -934,7 +1003,7 @@ async function handlePostEmbed(selectInteraction, rootInteraction, state, guild)
         !state.author?.name
     ) {
         await selectInteraction.deferUpdate();
-        await replyUserError(selectInteraction, {
+        await showError(selectInteraction, {
             type: ErrorTypes.VALIDATION,
             message: 'Add at least a title, description, or field before posting.',
         });
@@ -972,18 +1041,40 @@ async function handlePostEmbed(selectInteraction, rootInteraction, state, guild)
         const channel = chanInter.channels.first();
 
         if (!channel) {
-            await replyUserError(chanInter, {
+            await showError(chanInter, {
                 type: ErrorTypes.USER_INPUT,
                 message: 'Could not resolve the selected channel.',
             });
             return;
         }
 
-        const perms = channel.permissionsFor(guild.members.me);
-        if (!perms?.has([PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks])) {
-            await replyUserError(chanInter, {
+        // Re-checked here because the role limit may have changed since the builder was opened.
+        const member = await guild.members.fetch(chanInter.user.id);
+        if (!memberCanUseEmbeds(member, await getEmbedMinRoleId(chanInter.client, guild.id))) {
+            await showError(chanInter, {
                 type: ErrorTypes.PERMISSION,
-                message: `I need **Send Messages** and **Embed Links** permissions in ${channel} to post there.`,
+                message: 'You no longer have permission to post embeds.',
+            });
+            return;
+        }
+
+        if (!channel.permissionsFor(member)?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages])) {
+            await showError(chanInter, {
+                type: ErrorTypes.PERMISSION,
+                message: `You can't send messages in ${channel}, so you can't post an embed there.`,
+            });
+            return;
+        }
+
+        const files = imageFiles(state.thumbnail, state.image);
+        const required = [PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks];
+        if (files.length) required.push(PermissionFlagsBits.AttachFiles);
+
+        const perms = channel.permissionsFor(guild.members.me);
+        if (!perms?.has(required)) {
+            await showError(chanInter, {
+                type: ErrorTypes.PERMISSION,
+                message: `I need **Send Messages**, **Embed Links**${files.length ? ' and **Attach Files**' : ''} permissions in ${channel} to post there.`,
             });
             return;
         }
@@ -994,7 +1085,7 @@ async function handlePostEmbed(selectInteraction, rootInteraction, state, guild)
             finalEmbed.setDescription(null);
         }
 
-        await channel.send({ embeds: [finalEmbed] });
+        await channel.send({ embeds: [finalEmbed], files });
 
         await chanInter.followUp({
             embeds: [successEmbed('Embed Sent', `Your embed has been posted to ${channel}.`)],
@@ -1038,12 +1129,77 @@ async function handleJsonExport(selectInteraction, rootInteraction, state) {
     }
 }
 
+function buildPermissionsPanel(guild, minRoleId) {
+    let rule = 'Members with **Manage Messages** can use the embed builder.';
+    if (minRoleId) {
+        rule = guild.roles.cache.has(minRoleId)
+            ? `Members whose highest role is <@&${minRoleId}> or above can use the embed builder.`
+            : 'The chosen role was deleted, so only server managers can use the embed builder.';
+    }
+
+    return {
+        embeds: [
+            new EmbedBuilder()
+                .setTitle('Embed Permissions')
+                .setDescription(`${rule}\n\nMembers with **Manage Server** always have access.`)
+                .setColor(getColor('info')),
+        ],
+        components: [
+            new ActionRowBuilder().addComponents(
+                new RoleSelectMenuBuilder()
+                    .setCustomId('eb_perm_role')
+                    .setPlaceholder('Choose the minimum role...'),
+            ),
+            new ActionRowBuilder().addComponents(
+                new ButtonBuilder()
+                    .setCustomId('eb_perm_clear')
+                    .setLabel('Remove Role Limit')
+                    .setStyle(ButtonStyle.Secondary)
+                    .setDisabled(!minRoleId),
+            ),
+        ],
+    };
+}
+
+async function handlePermissions(buttonInteraction) {
+    await buttonInteraction.deferUpdate();
+    const { client, guild } = buttonInteraction;
+
+    const panel = await buttonInteraction.followUp({
+        ...buildPermissionsPanel(guild, await getEmbedMinRoleId(client, guild.id)),
+        flags: MessageFlags.Ephemeral,
+    });
+
+    const collector = panel.createMessageComponentCollector({
+        filter: i => i.user.id === buttonInteraction.user.id,
+        time: 120_000,
+    });
+
+    collector.on('collect', async i => {
+        try {
+            await i.deferUpdate();
+            if (!canManageEmbedPermissions(i.member)) return;
+
+            const roleId = i.customId === 'eb_perm_role' ? i.values[0] : null;
+            await setEmbedMinRoleId(client, guild.id, roleId);
+            await i.editReply(buildPermissionsPanel(guild, roleId));
+        } catch (error) {
+            logger.error('Embed permissions update failed:', error);
+            await showError(i, {
+                type: ErrorTypes.CONFIGURATION,
+                message: 'The permission setting could not be saved.',
+            }).catch(() => {});
+        }
+    });
+}
+
 export default {
     slashOnly: true,
     data: new SlashCommandBuilder()
         .setName('embedbuilder')
         .setDescription('Build and post a fully custom embed with live preview')
-        .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
+        // Access is checked in execute(): a Discord-level default would hide the command from the chosen role.
+        .setDMPermission(false),
 
     async execute(interaction) {
         try {
@@ -1054,10 +1210,20 @@ export default {
 
             const guild = interaction.guild;
 
+            const minRoleId = await getEmbedMinRoleId(interaction.client, guild.id);
+            if (!memberCanUseEmbeds(interaction.member, minRoleId)) {
+                await replyUserError(interaction, {
+                    type: ErrorTypes.PERMISSION,
+                    message: 'You do not have permission to create embeds in this server.',
+                });
+                return;
+            }
+
             const state = {
+                canManagePermissions: canManageEmbedPermissions(interaction.member),
                 title:       null,
                 description: null,
-                color:       getColor('primary'),
+                color:       null,
                 author:      null,
                 footer:      null,
                 thumbnail:   null,
@@ -1113,7 +1279,7 @@ export default {
                         case 'eb_main_reset_all':
                             state.title       = null;
                             state.description = null;
-                            state.color       = getColor('primary');
+                            state.color       = null;
                             state.author      = null;
                             state.footer      = null;
                             state.thumbnail   = null;
@@ -1122,6 +1288,9 @@ export default {
                             state.fields      = [];
                             await ci.deferUpdate();
                             await refreshDashboard(interaction, state);
+                            break;
+                        case 'eb_main_permissions':
+                            await handlePermissions(ci);
                             break;
                         default:
                             await ci.deferUpdate();
@@ -1133,7 +1302,7 @@ export default {
                             ? error.userMessage || 'An error occurred.'
                             : 'An unexpected error occurred.';
                     if (!ci.replied && !ci.deferred) await ci.deferUpdate().catch(() => {});
-                    await replyUserError(ci, {
+                    await showError(ci, {
                         type: ErrorTypes.UNKNOWN,
                         message: msg,
                     }).catch(() => {});
