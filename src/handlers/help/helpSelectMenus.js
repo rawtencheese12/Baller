@@ -25,6 +25,7 @@ const CATEGORY_ICONS = {
     Music: "🎵",
     Fun: "🎮",
     Leveling: "📊",
+    Roles: "🔕",
     Utility: "🔧",
     Ticket: "🎫",
     Welcome: "👋",
