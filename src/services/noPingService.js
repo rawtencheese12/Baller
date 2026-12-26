@@ -4,6 +4,14 @@ import { getGuildConfig, updateGuildConfig } from './config/guildConfig.js';
 
 export const MAX_PROTECTED_ROLES = 25;
 
+export const MAX_MESSAGE_LENGTH = 1000;
+
+const DEFAULT_MESSAGE = {
+  enabled: false,
+  text: "{user}, please don't ping {role}.",
+  pingUser: true,
+};
+
 const EMPTY_RULE = { allowlistEnabled: false, allowlist: [], blacklist: [] };
 
 /**
@@ -67,4 +75,31 @@ export function describeRule(rule) {
       : 'Nobody can ping it (allowlist is on but empty)';
   }
   return blacklist.length ? `Everyone can ping it${except}` : 'Nobody can ping it';
+}
+
+/** The server's custom message settings: { enabled, text, pingUser }. */
+export async function getNoPingMessage(client, guildId) {
+  const config = await getGuildConfig(client, guildId);
+  return { ...DEFAULT_MESSAGE, ...config.noPingMessage };
+}
+
+export async function updateNoPingMessage(client, guildId, changes) {
+  const next = { ...await getNoPingMessage(client, guildId), ...changes };
+  await updateGuildConfig(client, guildId, { noPingMessage: next });
+  return next;
+}
+
+/**
+ * The custom message as a Discord payload. `{user}` and `{role}` are filled in.
+ * Only the author can be notified, and only when pingUser is on.
+ */
+export function buildCustomMessage({ text, pingUser }, userId, roles) {
+  const mention = `<@${userId}>`;
+  let content = text.replaceAll('{user}', () => mention).replaceAll('{role}', () => roles);
+  // A ping needs a mention in the text, so add one if the message has none.
+  if (pingUser && !content.includes(mention)) content = `${mention} ${content}`;
+  return {
+    content: content.slice(0, 2000),
+    allowedMentions: { users: pingUser ? [userId] : [] },
+  };
 }
