@@ -11,16 +11,12 @@ import { replyUserError, ErrorTypes } from '../../utils/errorHandler.js';
 const REPLY_EDIT_WINDOW_MS = 14 * 60 * 1000;
 const activeChannels = new Set();
 
-/** Reads the options from a slash interaction or from positional prefix arguments. */
+/**
+ * Reads the options from a slash interaction or from positional prefix arguments.
+ * `amount` is null when not given, Infinity for "all" and NaN when invalid.
+ */
 function readOptions(interaction) {
-  if (!interaction._isPrefixCommand) {
-    return {
-      amount: interaction.options.getInteger('amount'),
-      time: interaction.options.getString('time'),
-    };
-  }
-
-  let amount = interaction.options.getString('amount');
+  let amount = interaction.options.getString('amount')?.trim().toLowerCase() || null;
   let time = interaction.options.getString('time');
 
   // Allows "purge 2h" without an amount.
@@ -28,7 +24,9 @@ function readOptions(interaction) {
     [amount, time] = [null, amount];
   }
 
-  if (amount !== null) {
+  if (amount === 'all') {
+    amount = Infinity;
+  } else if (amount !== null) {
     amount = /^\d+$/.test(amount) ? Number(amount) : NaN;
   }
 
@@ -39,11 +37,10 @@ export default {
     data: new SlashCommandBuilder()
     .setName("purge")
     .setDescription("Delete messages by amount, time frame, or both")
-    .addIntegerOption((option) =>
+    .addStringOption((option) =>
       option
         .setName("amount")
-        .setDescription("Number of messages to delete (no limit)")
-        .setMinValue(1),
+        .setDescription("Number of messages to delete, or all"),
     )
     .addStringOption((option) =>
       option
@@ -72,9 +69,9 @@ export default {
     const invalid = (message) => replyUserError(interaction, { type: ErrorTypes.VALIDATION, message });
 
     if (amount === null && !time)
-      return await invalid('Please specify an amount, a time frame (e.g. `2h`, `7d`), or both.');
+      return await invalid('Please specify an amount (a number or `all`), a time frame (e.g. `2h`, `7d`), or both.');
     if (amount !== null && !(amount >= 1))
-      return await invalid('The amount must be a whole number of 1 or more.');
+      return await invalid('The amount must be `all` or a whole number of 1 or more.');
 
     const timeFrameMs = time ? parseTimeFrame(time) : null;
     if (time && !timeFrameMs)
@@ -128,7 +125,7 @@ export default {
             metadata: {
               channelId: channel.id,
               messageCount: deleted,
-              requestedAmount: amount ?? 'all',
+              requestedAmount: Number.isFinite(amount) ? amount : 'all',
               timeFrame: time,
               moderatorId: interaction.user.id
             }
