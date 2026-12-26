@@ -1,20 +1,54 @@
-import { SlashCommandBuilder, PermissionFlagsBits, PermissionsBitField, ChannelType, MessageFlags } from 'discord.js';
-import { createEmbed, successEmbed } from '../../utils/embeds.js';
+import { SlashCommandBuilder, PermissionFlagsBits, MessageFlags } from 'discord.js';
+import { successEmbed, infoEmbed, warningEmbed } from '../../utils/embeds.js';
 import { logEvent } from '../../utils/moderation.js';
 import { logger } from '../../utils/logger.js';
-import { getColor } from '../../config/bot.js';
+import { parseTimeFrame, purgeMessages, suppressDeleteLog } from '../../services/moderation/purgeService.js';
 
 import { InteractionHelper } from '../../utils/interactionHelper.js';
 import { replyUserError, ErrorTypes } from '../../utils/errorHandler.js';
+
+// Interaction replies can no longer be edited after 15 minutes.
+const REPLY_EDIT_WINDOW_MS = 14 * 60 * 1000;
+const activeChannels = new Set();
+
+/** Reads the options from a slash interaction or from positional prefix arguments. */
+function readOptions(interaction) {
+  if (!interaction._isPrefixCommand) {
+    return {
+      amount: interaction.options.getInteger('amount'),
+      time: interaction.options.getString('time'),
+    };
+  }
+
+  let amount = interaction.options.getString('amount');
+  let time = interaction.options.getString('time');
+
+  // Allows "purge 2h" without an amount.
+  if (amount && !time && parseTimeFrame(amount)) {
+    [amount, time] = [null, amount];
+  }
+
+  if (amount !== null) {
+    amount = /^\d+$/.test(amount) ? Number(amount) : NaN;
+  }
+
+  return { amount, time };
+}
+
 export default {
     data: new SlashCommandBuilder()
     .setName("purge")
-    .setDescription("Delete a specific amount of messages")
+    .setDescription("Delete messages by amount, time frame, or both")
     .addIntegerOption((option) =>
       option
         .setName("amount")
-        .setDescription("Number of messages (1-100)")
-        .setRequired(true),
+        .setDescription("Number of messages to delete (no limit)")
+        .setMinValue(1),
+    )
+    .addStringOption((option) =>
+      option
+        .setName("time")
+        .setDescription("Delete messages from the last e.g. 30m, 2h, 7d, 1w, 1d12h"),
     )
 .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages),
   category: "moderation",
@@ -33,52 +67,98 @@ export default {
       return;
     }
 
-    const amount = interaction.options.getInteger("amount");
+    const { amount, time } = readOptions(interaction);
     const channel = interaction.channel;
+    const invalid = (message) => replyUserError(interaction, { type: ErrorTypes.VALIDATION, message });
 
-    if (amount < 1 || amount > 100)
-      return await replyUserError(interaction, { type: ErrorTypes.VALIDATION, message: 'Please specify a number between 1 and 100.' });
+    if (amount === null && !time)
+      return await invalid('Please specify an amount, a time frame (e.g. `2h`, `7d`), or both.');
+    if (amount !== null && !(amount >= 1))
+      return await invalid('The amount must be a whole number of 1 or more.');
+
+    const timeFrameMs = time ? parseTimeFrame(time) : null;
+    if (time && !timeFrameMs)
+      return await invalid('Invalid time frame. Use e.g. `30m`, `2h`, `7d`, `1w` or `1d12h`.');
+
+    const missing = channel.permissionsFor(interaction.guild.members.me)?.missing([
+      PermissionFlagsBits.ViewChannel,
+      PermissionFlagsBits.ReadMessageHistory,
+      PermissionFlagsBits.ManageMessages,
+    ]);
+    if (!missing || missing.length > 0)
+      return await invalid('I need the View Channel, Read Message History and Manage Messages permissions in this channel.');
+
+    if (activeChannels.has(channel.id))
+      return await invalid('A purge is already running in this channel.');
+    activeChannels.add(channel.id);
 
     try {
-      const fetched = await channel.messages.fetch({ limit: amount });
-      const deleted = await channel.bulkDelete(fetched, true);
-      const deletedCount = deleted.size;
-
-      await logEvent({
-        client,
-        guild: interaction.guild,
-        event: {
-          action: "Messages Purged",
-          target: `${channel} (${deletedCount} messages)`,
-          executor: `${interaction.user.tag} (${interaction.user.id})`,
-          reason: `Deleted ${deletedCount} messages`,
-          metadata: {
-            channelId: channel.id,
-            messageCount: deletedCount,
-            requestedAmount: amount,
-            moderatorId: interaction.user.id
-          }
-        }
-      });
+      // The prefix command message is removed too, without counting toward the amount.
+      if (interaction._isPrefixCommand) {
+        suppressDeleteLog(interaction.id);
+        await channel.messages.delete(interaction.id).catch(err =>
+          logger.debug('Failed to delete purge command message:', err)
+        );
+      }
 
       await InteractionHelper.safeEditReply(interaction, {
-        embeds: [
-          successEmbed(
-            "Messages Purged",
-            `Deleted ${deletedCount} messages in ${channel}.`,
-          ),
-        ],
-        flags: MessageFlags.Ephemeral,
+        embeds: [infoEmbed('Purging Messages', 'This can take a while for large purges or messages older than 14 days.')],
       });
 
+      const { deleted, failed, error } = await purgeMessages(channel, {
+        // Command IDs are snowflakes, so nothing sent after the command is touched.
+        before: interaction.id,
+        amount: amount ?? Infinity,
+        since: timeFrameMs ? interaction.createdTimestamp - timeFrameMs : 0,
+      });
+
+      if (error) logger.error('Purge command error:', error);
+
+      const scope = time ? ` from the last ${time}` : '';
+
+      if (deleted > 0) {
+        await logEvent({
+          client,
+          guild: interaction.guild,
+          event: {
+            action: "Messages Purged",
+            target: `${channel} (${deleted} messages)`,
+            executor: `${interaction.user.tag} (${interaction.user.id})`,
+            reason: `Deleted ${deleted} messages${scope}`,
+            metadata: {
+              channelId: channel.id,
+              messageCount: deleted,
+              requestedAmount: amount ?? 'all',
+              timeFrame: time,
+              moderatorId: interaction.user.id
+            }
+          }
+        });
+      }
+
+      let summary = `Deleted ${deleted} messages${scope} in ${channel}.`;
+      if (failed > 0) summary += ` ${failed} system messages could not be deleted.`;
+      if (error) summary += ' The purge stopped early because of an error.';
+      const embed = error
+        ? warningEmbed('Purge Incomplete', summary)
+        : successEmbed('Messages Purged', summary);
+
+      let channelReply = null;
+      if (Date.now() - interaction.createdTimestamp < REPLY_EDIT_WINDOW_MS) {
+        await InteractionHelper.safeEditReply(interaction, { embeds: [embed] });
+      } else {
+        channelReply = await channel.send({ embeds: [embed] });
+      }
+
       setTimeout(() => {
-        interaction.deleteReply().catch(err => 
-          logger.debug('Failed to auto-delete purge response:', err)
-        );
-      }, 3000);
+        const removal = channelReply ? channelReply.delete() : interaction.deleteReply();
+        removal.catch(err => logger.debug('Failed to auto-delete purge response:', err));
+      }, error ? 15000 : 3000);
     } catch (error) {
       logger.error('Purge command error:', error);
-      await replyUserError(interaction, { type: ErrorTypes.UNKNOWN, message: 'An unexpected error occurred during message deletion. Note: Messages older than 14 days cannot be bulk deleted.' });
+      await replyUserError(interaction, { type: ErrorTypes.UNKNOWN, message: 'An unexpected error occurred during message deletion.' });
+    } finally {
+      activeChannels.delete(channel.id);
     }
   }
 };
