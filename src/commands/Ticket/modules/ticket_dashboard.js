@@ -28,6 +28,17 @@ import {
     messageHasButtonCustomId,
     formatPanelStatusField,
 } from '../../../utils/panelStatus.js';
+import {
+    buildPanelEmbeds,
+    buildPanelButtonRow,
+    parseHexColor,
+    isImageUrl,
+} from '../../../utils/ticket/ticketPanel.js';
+import {
+    MAX_TICKET_STAFF_ROLES,
+    getTicketStaffRoleIds,
+    setTicketStaffRoleIds,
+} from '../../../utils/ticket/ticketStaffRoles.js';
 import { startDashboardSession } from '../../../utils/dashboardSession.js';
 
 function buildButtonRow(guildConfig, guildId, disabled = false, panelStatus = null) {
@@ -56,7 +67,7 @@ function buildButtonRow(guildConfig, guildId, disabled = false, panelStatus = nu
             .setDisabled(disabled),
         new ButtonBuilder()
             .setCustomId(`ticket_cfg_staff_role_btn_${guildId}`)
-            .setLabel('Staff Role')
+            .setLabel('Staff Roles')
             .setStyle(ButtonStyle.Secondary)
             .setEmoji('🛡️')
             .setDisabled(disabled),
@@ -79,23 +90,6 @@ async function persistPanelMessageId(client, guildId, guildConfig, messageId) {
     }
 }
 
-function buildPanelEmbed(config) {
-    return new EmbedBuilder()
-        .setTitle('Support Tickets')
-        .setDescription(config.ticketPanelMessage || 'Click the button below to create a support ticket.')
-        .setColor(getColor('info'));
-}
-
-function buildPanelButtonRow(config) {
-    return new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-            .setCustomId('create_ticket')
-            .setLabel(config.ticketButtonLabel || 'Create Ticket')
-            .setStyle(ButtonStyle.Primary)
-            .setEmoji('📩'),
-    );
-}
-
 async function repostTicketPanel(client, guild, guildConfig, guildId) {
     const channel = await guild.channels.fetch(guildConfig.ticketPanelChannelId).catch(() => null);
     if (!channel) {
@@ -107,7 +101,7 @@ async function repostTicketPanel(client, guild, guildConfig, guildId) {
     }
 
     const sentPanel = await channel.send({
-        embeds: [buildPanelEmbed(guildConfig)],
+        embeds: buildPanelEmbeds(guildConfig),
         components: [buildPanelButtonRow(guildConfig)],
     });
 
@@ -123,9 +117,23 @@ function formatCloseDuration(ms) {
     return `${minutes}m`;
 }
 
+function formatStaffRoles(config) {
+    const roleIds = getTicketStaffRoleIds(config);
+    return roleIds.length ? roleIds.map(id => `<@&${id}>`).join(' ') : '`Not set`';
+}
+
+function formatPanelImages(config) {
+    const links = [
+        ['Thumbnail', config.ticketPanelThumbnail],
+        ['Top banner', config.ticketPanelTopBanner],
+        ['Bottom banner', config.ticketPanelBottomBanner],
+    ].filter(([, url]) => url);
+    // Names only: three long URLs would exceed Discord's 1024-character field limit.
+    return links.length ? links.map(([name]) => name).join(', ') : '`None`';
+}
+
 function buildDashboardEmbed(config, guild, panelStatus = null, ticketStats = null) {
     const panelChannel = config.ticketPanelChannelId ? `<#${config.ticketPanelChannelId}>` : '`Not set`';
-    const staffRole = config.ticketStaffRoleId ? `<@&${config.ticketStaffRoleId}>` : '`Not set`';
     const ticketLogsChannel = config.ticketLogsChannelId ? `<#${config.ticketLogsChannelId}>` : '`Not set`';
     const transcriptChannel = config.ticketTranscriptChannelId ? `<#${config.ticketTranscriptChannelId}>` : '`Not set`';
 
@@ -154,12 +162,15 @@ function buildDashboardEmbed(config, guild, panelStatus = null, ticketStats = nu
         .addFields(
             { name: 'Panel Status', value: panelStatusValue, inline: false },
             { name: 'Panel Channel', value: panelChannel, inline: true },
-            { name: 'Staff Role', value: staffRole, inline: true },
+            { name: 'Staff Roles', value: formatStaffRoles(config), inline: true },
             { name: '\u200B', value: '\u200B', inline: true },
             { name: 'Open Tickets Category', value: openCategory, inline: true },
             { name: 'Closed Tickets Category', value: closedCategory, inline: true },
             { name: '\u200B', value: '\u200B', inline: true },
             { name: 'Panel Message', value: panelMsg, inline: false },
+            { name: 'Panel Color', value: `\`${config.ticketPanelColor || 'Default'}\``, inline: true },
+            { name: 'Panel Images', value: formatPanelImages(config), inline: true },
+            { name: '\u200B', value: '\u200B', inline: true },
             { name: 'Button Label', value: btnLabel, inline: true },
             { name: 'Max Tickets/User', value: String(config.maxTicketsPerUser || 3), inline: true },
             { name: 'DM on Close', value: config.dmOnClose !== false ? 'Enabled' : 'Disabled', inline: true },
@@ -184,6 +195,16 @@ function buildSelectMenu(guildId) {
                 .setDescription('Change the message displayed on the ticket creation panel')
                 .setValue('panel_message')
                 .setEmoji('📝'),
+            new StringSelectMenuOptionBuilder()
+                .setLabel('Change Panel Color')
+                .setDescription('Set the color of the ticket panel embed')
+                .setValue('panel_color')
+                .setEmoji('🎨'),
+            new StringSelectMenuOptionBuilder()
+                .setLabel('Set Panel Images')
+                .setDescription('Thumbnail, top banner and bottom banner')
+                .setValue('panel_images')
+                .setEmoji('🖼️'),
             new StringSelectMenuOptionBuilder()
                 .setLabel('Edit Button Label')
                 .setDescription('Change the label on the Create Ticket button')
@@ -245,7 +266,7 @@ async function updateLivePanel(client, guild, config, guildId) {
         if (!panelStatus.exists || !panelStatus.message) return false;
 
         await panelStatus.message.edit({
-            embeds: [buildPanelEmbed(config)],
+            embeds: buildPanelEmbeds(config),
             components: [buildPanelButtonRow(config)],
         });
         return true;
@@ -295,6 +316,12 @@ export default {
                     switch (selectedOption) {
                         case 'panel_message':
                             await handlePanelMessage(selectInteraction, interaction, guildConfig, guildId, client);
+                            break;
+                        case 'panel_color':
+                            await handlePanelColor(selectInteraction, interaction, guildConfig, guildId, client);
+                            break;
+                        case 'panel_images':
+                            await handlePanelImages(selectInteraction, interaction, guildConfig, guildId, client);
                             break;
                         case 'button_label':
                             await handleButtonLabel(selectInteraction, interaction, guildConfig, guildId, client);
@@ -399,6 +426,121 @@ async function handlePanelMessage(selectInteraction, rootInteraction, guildConfi
     await refreshDashboard(rootInteraction, guildConfig, guildId, client);
 }
 
+// Shows a modal and resolves with the submission, or null if it was dismissed.
+async function promptModal(interaction, customId, title, inputs) {
+    // Unique per click, so a dismissed modal's listener can't also answer the next one.
+    const modalId = `${customId}_${interaction.id}`;
+    const modal = new ModalBuilder()
+        .setCustomId(modalId)
+        .setTitle(title)
+        .addComponents(inputs.map(({ id, label, value, placeholder, maxLength }) => {
+            const input = new TextInputBuilder()
+                .setCustomId(id)
+                .setLabel(label)
+                .setStyle(TextInputStyle.Short)
+                .setPlaceholder(placeholder)
+                .setMaxLength(maxLength)
+                .setRequired(false);
+            if (value) input.setValue(value);
+            return new ActionRowBuilder().addComponents(input);
+        }));
+
+    await interaction.showModal(modal);
+
+    return interaction
+        .awaitModalSubmit({
+            filter: i => i.customId === modalId && i.user.id === interaction.user.id,
+            time: 120_000,
+        })
+        .catch(() => null);
+}
+
+async function savePanelStyle(submitted, rootInteraction, guildConfig, guildId, client, title) {
+    // Editing the live panel can take longer than Discord's 3 second reply window.
+    await submitted.deferReply({ flags: MessageFlags.Ephemeral });
+    await setGuildConfig(client, guildId, guildConfig);
+    const panelUpdated = await updateLivePanel(client, rootInteraction.guild, guildConfig, guildId);
+
+    await submitted.editReply({
+        embeds: [
+            successEmbed(
+                title,
+                panelUpdated
+                    ? 'The live ticket panel has been refreshed.'
+                    : 'Saved, but the live panel could not be updated. If it was deleted, use **Repost Panel** on the dashboard.',
+            ),
+        ],
+    });
+
+    await refreshDashboard(rootInteraction, guildConfig, guildId, client);
+}
+
+async function handlePanelColor(selectInteraction, rootInteraction, guildConfig, guildId, client) {
+    const submitted = await promptModal(selectInteraction, 'ticket_cfg_color', 'Panel Color', [
+        {
+            id: 'color_input',
+            label: 'Hex color (leave empty for default)',
+            value: guildConfig.ticketPanelColor,
+            placeholder: '#FF5500',
+            maxLength: 7,
+        },
+    ]);
+    if (!submitted) return;
+
+    const raw = submitted.fields.getTextInputValue('color_input').trim();
+    const color = parseHexColor(raw);
+    if (raw && !color) {
+        await replyUserError(submitted, {
+            type: ErrorTypes.VALIDATION,
+            message: 'Enter a 6-digit hex color, for example `#FF5500`.',
+        });
+        return;
+    }
+
+    guildConfig.ticketPanelColor = color;
+    await savePanelStyle(submitted, rootInteraction, guildConfig, guildId, client, 'Panel Color Updated');
+}
+
+const PANEL_IMAGE_FIELDS = [
+    { key: 'ticketPanelThumbnail', label: 'Thumbnail URL (small, top right)' },
+    { key: 'ticketPanelTopBanner', label: 'Top banner URL' },
+    { key: 'ticketPanelBottomBanner', label: 'Bottom banner URL' },
+];
+
+async function handlePanelImages(selectInteraction, rootInteraction, guildConfig, guildId, client) {
+    const submitted = await promptModal(
+        selectInteraction,
+        'ticket_cfg_images',
+        'Panel Images (empty removes)',
+        PANEL_IMAGE_FIELDS.map(({ key, label }) => ({
+            id: key,
+            label,
+            value: guildConfig[key],
+            placeholder: 'https://example.com/image.png',
+            maxLength: 1000,
+        })),
+    );
+    if (!submitted) return;
+
+    const values = PANEL_IMAGE_FIELDS.map(field => ({
+        ...field,
+        url: submitted.fields.getTextInputValue(field.key).trim(),
+    }));
+    const invalid = values.filter(({ url }) => url && !isImageUrl(url));
+    if (invalid.length) {
+        await replyUserError(submitted, {
+            type: ErrorTypes.VALIDATION,
+            message: `Use a link starting with \`https://\` for: ${invalid.map(f => f.label).join(', ')}. No images were changed.`,
+        });
+        return;
+    }
+
+    for (const { key, url } of values) {
+        guildConfig[key] = url || null;
+    }
+    await savePanelStyle(submitted, rootInteraction, guildConfig, guildId, client, 'Panel Images Updated');
+}
+
 async function handleButtonLabel(selectInteraction, rootInteraction, guildConfig, guildId, client) {
     const modal = new ModalBuilder()
         .setCustomId('ticket_cfg_btn_label')
@@ -455,43 +597,47 @@ async function handleButtonLabel(selectInteraction, rootInteraction, guildConfig
 async function handleStaffRole(selectInteraction, rootInteraction, guildConfig, guildId, client) {
     await selectInteraction.deferUpdate();
 
-    const roleSelect = new RoleSelectMenuBuilder()
-        .setCustomId('ticket_cfg_staff_role')
-        .setPlaceholder('Select the staff role...')
-        .setMaxValues(1);
+    const { guild } = rootInteraction;
+    const currentIds = getTicketStaffRoleIds(guildConfig).filter(id => guild.roles.cache.has(id));
+    const customId = `ticket_cfg_staff_role_${selectInteraction.id}`;
 
-    const row = new ActionRowBuilder().addComponents(roleSelect);
+    const roleSelect = new RoleSelectMenuBuilder()
+        .setCustomId(customId)
+        .setPlaceholder('Select the staff roles...')
+        .setMinValues(0)
+        .setMaxValues(MAX_TICKET_STAFF_ROLES);
+    if (currentIds.length) roleSelect.setDefaultRoles(currentIds);
 
     await selectInteraction.followUp({
         embeds: [
             new EmbedBuilder()
-                .setTitle('🛡️ Change Staff Role')
+                .setTitle('🛡️ Change Staff Roles')
                 .setDescription(
-                    `**Current:** ${guildConfig.ticketStaffRoleId ? `<@&${guildConfig.ticketStaffRoleId}>` : '`Not set`'}\n\nSelect the role that should have staff access to manage tickets.`,
+                    `**Current:** ${formatStaffRoles(guildConfig)}\n\nSelect every role that should have staff access to tickets (up to ${MAX_TICKET_STAFF_ROLES}). Your selection replaces the current list.`,
                 )
                 .setColor(getColor('info')),
         ],
-        components: [row],
+        components: [new ActionRowBuilder().addComponents(roleSelect)],
         flags: MessageFlags.Ephemeral,
     });
 
     const roleCollector = rootInteraction.channel.createMessageComponentCollector({
         componentType: ComponentType.RoleSelect,
-        filter: i =>
-            i.user.id === selectInteraction.user.id && i.customId === 'ticket_cfg_staff_role',
+        filter: i => i.user.id === selectInteraction.user.id && i.customId === customId,
         time: 60_000,
         max: 1,
     });
 
     roleCollector.on('collect', async roleInteraction => {
         await roleInteraction.deferUpdate();
-        const role = roleInteraction.roles.first();
+        // @everyone shares the guild's ID; as a staff role it would open every ticket to all members.
+        const roleIds = [...roleInteraction.roles.keys()].filter(id => id !== guildId);
 
-        guildConfig.ticketStaffRoleId = role.id;
+        setTicketStaffRoleIds(guildConfig, roleIds);
         await setGuildConfig(client, guildId, guildConfig);
 
         await roleInteraction.followUp({
-            embeds: [successEmbed('Staff Role Updated', `Staff role set to ${role}.`)],
+            embeds: [successEmbed('Staff Roles Updated', `Staff roles: ${formatStaffRoles(guildConfig)}`)],
             flags: MessageFlags.Ephemeral,
         });
 
@@ -502,7 +648,7 @@ async function handleStaffRole(selectInteraction, rootInteraction, guildConfig, 
         if (reason === 'time' && collected.size === 0) {
             replyUserError(selectInteraction, {
                 type: ErrorTypes.RATE_LIMIT,
-                message: 'No role was selected. The staff role was not changed.',
+                message: 'No change was made to the staff roles.',
             }).catch(() => {});
         }
     });
@@ -949,6 +1095,11 @@ async function handleDeleteSystem(btnInteraction, rootInteraction, guildConfig, 
         'ticketPanelChannelId',
         'ticketPanelMessageId',
         'ticketStaffRoleId',
+        'ticketStaffRoleIds',
+        'ticketPanelColor',
+        'ticketPanelThumbnail',
+        'ticketPanelTopBanner',
+        'ticketPanelBottomBanner',
         'ticketCategoryId',
         'ticketClosedCategoryId',
         'ticketPanelMessage',

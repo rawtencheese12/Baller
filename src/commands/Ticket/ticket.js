@@ -7,6 +7,7 @@ import { logger } from '../../utils/logger.js';
 import { handleInteractionError, replyUserError, ErrorTypes } from '../../utils/errorHandler.js';
 
 import ticketConfig from './modules/ticket_dashboard.js';
+import { setTicketStaffRoleIds } from '../../utils/ticket/ticketStaffRoles.js';
 
 export default {
     data: new SlashCommandBuilder()
@@ -67,7 +68,7 @@ export default {
                     option
                         .setName("staff_role")
                         .setDescription(
-                            "The role that can access tickets (optional).",
+                            "A role that can access tickets (add more from the dashboard).",
                         )
                         .setRequired(false),
                 )
@@ -160,7 +161,7 @@ description: panelMessage,
                     const currentConfig = existingConfig;
                     currentConfig.ticketCategoryId = categoryChannel ? categoryChannel.id : null;
                     currentConfig.ticketClosedCategoryId = closedCategoryChannel ? closedCategoryChannel.id : null;
-                    currentConfig.ticketStaffRoleId = staffRole ? staffRole.id : null;
+                    setTicketStaffRoleIds(currentConfig, staffRole ? [staffRole.id] : []);
                     currentConfig.ticketPanelChannelId = panelChannel.id;
                     currentConfig.ticketPanelMessageId = sentPanel?.id || null;
                     currentConfig.ticketPanelMessage = panelMessage;
