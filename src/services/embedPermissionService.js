@@ -7,23 +7,26 @@ export function canManageEmbedPermissions(member) {
 }
 
 /**
- * Server managers always pass. With no minimum role set, Manage Messages is required.
- * A minimum role that was since deleted leaves access to server managers only.
+ * Server managers always pass. With allowed roles chosen, the member needs at least one of them
+ * (deleted roles match nobody). With nothing chosen, Manage Messages is required.
+ * `minRoleId` is the older "this role or above" setting, applied until allowed roles are saved.
  */
-export function memberCanUseEmbeds(member, minRoleId) {
+export function memberCanUseEmbeds(member, { roleIds, minRoleId }) {
     if (!member?.guild) return false;
     if (canManageEmbedPermissions(member)) return true;
+    if (roleIds.length) return roleIds.some(id => member.roles.cache.has(id));
     if (!minRoleId) return member.permissions.has(PermissionFlagsBits.ManageMessages);
 
     const minRole = member.guild.roles.cache.get(minRoleId);
     return Boolean(minRole) && member.roles.highest.comparePositionTo(minRole) >= 0;
 }
 
-export async function getEmbedMinRoleId(client, guildId) {
+export async function getEmbedAccess(client, guildId) {
     const config = await getGuildConfig(client, guildId);
-    return config.embedMinRoleId || null;
+    return { roleIds: config.embedRoleIds || [], minRoleId: config.embedMinRoleId || null };
 }
 
-export async function setEmbedMinRoleId(client, guildId, roleId) {
-    await updateGuildConfig(client, guildId, { embedMinRoleId: roleId });
+/** An empty list removes the role restriction. */
+export async function setEmbedRoleIds(client, guildId, roleIds) {
+    await updateGuildConfig(client, guildId, { embedRoleIds: roleIds, embedMinRoleId: null });
 }

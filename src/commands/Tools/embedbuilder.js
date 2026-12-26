@@ -27,8 +27,8 @@ import { getColor } from '../../config/bot.js';
 import {
     canManageEmbedPermissions,
     memberCanUseEmbeds,
-    getEmbedMinRoleId,
-    setEmbedMinRoleId,
+    getEmbedAccess,
+    setEmbedRoleIds,
 } from '../../services/embedPermissionService.js';
 import { readUploadedImage, imageUrl, imageFiles } from '../../utils/embedImages.js';
 
@@ -1048,9 +1048,9 @@ async function handlePostEmbed(selectInteraction, rootInteraction, state, guild)
             return;
         }
 
-        // Re-checked here because the role limit may have changed since the builder was opened.
+        // Re-checked here because the allowed roles may have changed since the builder was opened.
         const member = await guild.members.fetch(chanInter.user.id);
-        if (!memberCanUseEmbeds(member, await getEmbedMinRoleId(chanInter.client, guild.id))) {
+        if (!memberCanUseEmbeds(member, await getEmbedAccess(chanInter.client, guild.id))) {
             await showError(chanInter, {
                 type: ErrorTypes.PERMISSION,
                 message: 'You no longer have permission to post embeds.',
@@ -1129,13 +1129,26 @@ async function handleJsonExport(selectInteraction, rootInteraction, state) {
     }
 }
 
-function buildPermissionsPanel(guild, minRoleId) {
+function buildPermissionsPanel(guild, { roleIds, minRoleId }) {
+    const existing = roleIds.filter(id => guild.roles.cache.has(id));
+
     let rule = 'Members with **Manage Messages** can use the embed builder.';
-    if (minRoleId) {
+    if (roleIds.length) {
+        rule = existing.length
+            ? `Only members with one of these roles can use the embed builder: ${existing.map(id => `<@&${id}>`).join(', ')}`
+            : 'The chosen roles were deleted, so only server managers can use the embed builder.';
+    } else if (minRoleId) {
         rule = guild.roles.cache.has(minRoleId)
             ? `Members whose highest role is <@&${minRoleId}> or above can use the embed builder.`
             : 'The chosen role was deleted, so only server managers can use the embed builder.';
     }
+
+    const roleSelect = new RoleSelectMenuBuilder()
+        .setCustomId('eb_perm_roles')
+        .setPlaceholder('Choose the allowed roles...')
+        .setMinValues(1)
+        .setMaxValues(25)
+        .setDefaultRoles(existing);
 
     return {
         embeds: [
@@ -1145,17 +1158,13 @@ function buildPermissionsPanel(guild, minRoleId) {
                 .setColor(getColor('info')),
         ],
         components: [
-            new ActionRowBuilder().addComponents(
-                new RoleSelectMenuBuilder()
-                    .setCustomId('eb_perm_role')
-                    .setPlaceholder('Choose the minimum role...'),
-            ),
+            new ActionRowBuilder().addComponents(roleSelect),
             new ActionRowBuilder().addComponents(
                 new ButtonBuilder()
                     .setCustomId('eb_perm_clear')
-                    .setLabel('Remove Role Limit')
+                    .setLabel('Remove Role Restriction')
                     .setStyle(ButtonStyle.Secondary)
-                    .setDisabled(!minRoleId),
+                    .setDisabled(!roleIds.length && !minRoleId),
             ),
         ],
     };
@@ -1166,7 +1175,7 @@ async function handlePermissions(buttonInteraction) {
     const { client, guild } = buttonInteraction;
 
     const panel = await buttonInteraction.followUp({
-        ...buildPermissionsPanel(guild, await getEmbedMinRoleId(client, guild.id)),
+        ...buildPermissionsPanel(guild, await getEmbedAccess(client, guild.id)),
         flags: MessageFlags.Ephemeral,
     });
 
@@ -1180,9 +1189,9 @@ async function handlePermissions(buttonInteraction) {
             await i.deferUpdate();
             if (!canManageEmbedPermissions(i.member)) return;
 
-            const roleId = i.customId === 'eb_perm_role' ? i.values[0] : null;
-            await setEmbedMinRoleId(client, guild.id, roleId);
-            await i.editReply(buildPermissionsPanel(guild, roleId));
+            const roleIds = i.customId === 'eb_perm_roles' ? [...i.values] : [];
+            await setEmbedRoleIds(client, guild.id, roleIds);
+            await i.editReply(buildPermissionsPanel(guild, { roleIds, minRoleId: null }));
         } catch (error) {
             logger.error('Embed permissions update failed:', error);
             await showError(i, {
@@ -1198,7 +1207,7 @@ export default {
     data: new SlashCommandBuilder()
         .setName('embedbuilder')
         .setDescription('Build and post a fully custom embed with live preview')
-        // Access is checked in execute(): a Discord-level default would hide the command from the chosen role.
+        // Access is checked in execute(): a Discord-level default would hide the command from the allowed roles.
         .setDMPermission(false),
 
     async execute(interaction) {
@@ -1210,8 +1219,8 @@ export default {
 
             const guild = interaction.guild;
 
-            const minRoleId = await getEmbedMinRoleId(interaction.client, guild.id);
-            if (!memberCanUseEmbeds(interaction.member, minRoleId)) {
+            const access = await getEmbedAccess(interaction.client, guild.id);
+            if (!memberCanUseEmbeds(interaction.member, access)) {
                 await replyUserError(interaction, {
                     type: ErrorTypes.PERMISSION,
                     message: 'You do not have permission to create embeds in this server.',
@@ -1243,6 +1252,18 @@ export default {
 
             collector.on('collect', async ci => {
                 try {
+                    // A panel stays open for a while, so access is re-checked on every click.
+                    const member = await guild.members.fetch({ user: ci.user.id, force: true });
+                    if (!memberCanUseEmbeds(member, await getEmbedAccess(ci.client, guild.id))) {
+                        await showError(ci, {
+                            type: ErrorTypes.PERMISSION,
+                            message: 'You no longer have permission to use the embed builder.',
+                        });
+                        collector.stop('revoked');
+                        await InteractionHelper.safeEditReply(interaction, { components: [] });
+                        return;
+                    }
+
                     switch (ci.customId) {
                         case 'eb_main_edit_content':
                             await handleEditContent(ci, interaction, state);
