@@ -64,11 +64,11 @@ function resolveModalValue(key, interaction) {
     }
 
     if (key === 'modRole') {
-        const roleId = interaction.fields.getField('mod_role')?.values?.[0];
-        if (!roleId) {
-            throw new Error('Please select a moderator role.');
+        const roleIds = interaction.fields.getField('mod_role')?.values;
+        if (!roleIds?.length) {
+            throw new Error('Please select at least one moderator role.');
         }
-        return roleId;
+        return [...roleIds];
     }
 
     const rawValue = interaction.fields.getTextInputValue('value');
@@ -82,8 +82,8 @@ function buildSuccessMessage(key, value, guild) {
     }
 
     if (key === 'modRole') {
-        const role = guild?.roles?.cache?.get(value);
-        return `Moderator role set to ${role ?? `<@&${value}>`}.`;
+        const roles = [value].flat().filter(Boolean).map((id) => `<@&${id}>`).join(', ');
+        return roles ? `Moderator roles set to ${roles}.` : 'Moderator roles cleared.';
     }
 
     return `The setting \`${key}\` has been updated successfully.`;

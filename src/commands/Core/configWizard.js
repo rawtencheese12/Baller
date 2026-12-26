@@ -22,6 +22,7 @@ import { getGuildConfig, setConfigValue } from '../../services/config/guildConfi
 import ConfigService from '../../services/config/configService.js';
 import { logger } from '../../utils/logger.js';
 import { botConfig, getCommandPrefix } from '../../config/bot.js';
+import { getModeratorRoleIds } from '../../utils/permissionGuard.js';
 
 const DASHBOARD_CUSTOM_ID = 'config_select';
 const WIZARD_BUTTON_ID = 'config_wizard';
@@ -59,12 +60,14 @@ function formatChannelMention(guild, channelId) {
     return channel ? `<#${channelId}>` : `#${channelId}`;
 }
 
-function formatRoleMention(guild, roleId) {
-    if (!roleId) {
+function formatRoleMentions(guild, modRole) {
+    const roleIds = getModeratorRoleIds(modRole);
+    if (!roleIds.length) {
         return '`Not set`';
     }
-    const role = guild.roles.cache.get(roleId);
-    return role ? `<@&${roleId}>` : `@${roleId}`;
+    return roleIds
+        .map((roleId) => (guild.roles.cache.has(roleId) ? `<@&${roleId}>` : `@${roleId}`))
+        .join(', ');
 }
 
 function getBotPresenceText() {
@@ -104,8 +107,8 @@ function buildDashboardEmbed(config, guild) {
                 inline: true,
             },
             {
-                name: '🛡️ Moderator Role',
-                value: formatRoleMention(guild, config.modRole),
+                name: '🛡️ Moderator Roles',
+                value: formatRoleMentions(guild, config.modRole),
                 inline: true,
             },
             {
@@ -152,8 +155,8 @@ function buildSettingsSelect(guildId) {
                     .setValue('prefix')
                     .setEmoji('⌨️'),
                 new StringSelectMenuOptionBuilder()
-                    .setLabel('Moderator Role')
-                    .setDescription('Role used for moderation commands')
+                    .setLabel('Moderator Roles')
+                    .setDescription('Roles used for moderation commands')
                     .setValue('modRole')
                     .setEmoji('🛡️'),
                 new StringSelectMenuOptionBuilder()
@@ -238,10 +241,9 @@ function formatSavedAck(key, value, guild) {
 
     if (key === 'modRole') {
         if (value === null) {
-            return 'Moderator role cleared.';
+            return 'Moderator roles cleared.';
         }
-        const role = guild.roles.cache.get(value);
-        return `Moderator role saved as ${role ?? `<@&${value}>`}.`;
+        return `Moderator roles saved as ${formatRoleMentions(guild, value)}.`;
     }
 
     return 'Setting saved.';
@@ -325,15 +327,17 @@ async function runSetupWizard(buttonInteraction, config, guild, client, rootInte
         },
         {
             key: 'modRole',
-            skipMessage: 'Keeping the current moderator role.',
-            question: 'What role should moderators have?\nSend a role mention, role ID, `none` to clear, `skip` to keep the current value, or `cancel` to stop.',
+            skipMessage: 'Keeping the current moderator roles.',
+            question: 'Which roles are moderator roles?\nSend one or more role mentions or IDs (this replaces the current list), `none` to clear, `skip` to keep the current value, or `cancel` to stop.',
             parse: async (answer) => {
                 const normalized = answer.trim();
                 if (normalized.toLowerCase() === 'skip') return undefined;
                 if (normalized.toLowerCase() === 'none') return null;
-                const id = extractId(normalized);
-                if (!id) throw new Error('Provide a valid role mention or ID from this server.');
-                return validateGuildRoleId(guild, id);
+                const ids = normalized.replace(/>\s*</g, '> <').split(/[\s,]+/).filter(Boolean).map(extractId);
+                if (!ids.length || ids.includes(null)) {
+                    throw new Error('Provide valid role mentions or IDs from this server.');
+                }
+                return Promise.all([...new Set(ids)].map((id) => validateGuildRoleId(guild, id)));
             },
         },
     ];
@@ -464,7 +468,8 @@ async function runSetupWizard(buttonInteraction, config, guild, client, rootInte
     }
 }
 
-async function showSettingModal(selectInteraction, guildId, setting) {
+async function showSettingModal(selectInteraction, guild, setting) {
+    const guildId = guild.id;
     const modalCustomId = `config_wizard_modal:${setting}:${guildId}`;
 
     if (setting === 'logChannelId') {
@@ -493,18 +498,25 @@ async function showSettingModal(selectInteraction, guildId, setting) {
     if (setting === 'modRole') {
         const modal = new ModalBuilder()
             .setCustomId(modalCustomId)
-            .setTitle('🛡️ Update Moderator Role');
+            .setTitle('🛡️ Update Moderator Roles');
+
+        const config = await getGuildConfig(selectInteraction.client, guildId);
+        // Discord rejects the modal if a preselected role no longer exists.
+        const currentRoleIds = getModeratorRoleIds(config.modRole)
+            .filter((roleId) => guild.roles.cache.has(roleId));
+
 
         const roleSelect = new RoleSelectMenuBuilder()
             .setCustomId('mod_role')
-            .setPlaceholder('Select a moderator role...')
+            .setPlaceholder('Select moderator roles...')
             .setMinValues(1)
-            .setMaxValues(1)
+            .setMaxValues(20)
+            .setDefaultRoles(currentRoleIds)
             .setRequired(true);
 
         const roleLabel = new LabelBuilder()
-            .setLabel('Moderator Role')
-            .setDescription('Role used for moderation commands')
+            .setLabel('Moderator Roles')
+            .setDescription('Roles used for moderation commands')
             .setRoleSelectMenuComponent(roleSelect);
 
         modal.addLabelComponents(roleLabel);
@@ -538,11 +550,11 @@ function resolveSettingModalValue(setting, submitted) {
     }
 
     if (setting === 'modRole') {
-        const roleId = submitted.fields.getField('mod_role')?.values?.[0];
-        if (!roleId) {
-            throw new Error('Please select a moderator role.');
+        const roleIds = submitted.fields.getField('mod_role')?.values;
+        if (!roleIds?.length) {
+            throw new Error('Please select at least one moderator role.');
         }
-        return roleId;
+        return [...roleIds];
     }
 
     const prefix = submitted.fields.getTextInputValue('value')?.trim();
@@ -559,8 +571,7 @@ function buildSettingSuccessMessage(setting, value, guild) {
     }
 
     if (setting === 'modRole') {
-        const role = guild.roles.cache.get(value);
-        return `Moderator role set to ${role ?? `<@&${value}>`}.`;
+        return `Moderator roles set to ${formatRoleMentions(guild, value)}.`;
     }
 
     return `Server prefix set to \`${value}\`.`;
@@ -659,7 +670,7 @@ export default {
 
                     if (componentInteraction.isStringSelectMenu()) {
                         const selected = componentInteraction.values[0];
-                        await showSettingModal(componentInteraction, interaction.guildId, selected);
+                        await showSettingModal(componentInteraction, interaction.guild, selected);
                         await handleSettingModalSubmit(
                             componentInteraction,
                             interaction,
