@@ -41,7 +41,11 @@ const ConfigValueSchemas = Object.freeze({
     reportChannelId: z.union([z.string().min(1), z.object({ id: z.string().min(1) }), z.null()]),
     premiumRoleId: z.union([z.string().min(1), z.object({ id: z.string().min(1) })]),
     autoRole: z.union([z.string().min(1), z.object({ id: z.string().min(1) })]),
-    modRole: z.union([z.string().min(1), z.object({ id: z.string().min(1) })]),
+    modRole: z.union([
+        z.string().min(1),
+        z.object({ id: z.string().min(1) }),
+        z.array(z.string().min(1)).min(1).max(20),
+    ]),
     adminRole: z.union([z.string().min(1), z.object({ id: z.string().min(1) })]),
     prefix: z.string().min(1).max(10),
     dmOnClose: z.boolean(),
@@ -195,26 +199,29 @@ class ConfigService {
                 );
             }
 
-            const roleId = typeof value === 'string' ? value : value.id;
-            const role = guild.roles.cache.get(roleId);
-
-            if (!role) {
-                throw createError(
-                    'Role not found',
-                    ErrorTypes.VALIDATION,
-                    'The specified role does not exist.',
-                    { key, roleId }
-                );
-            }
-
             const botHighestRole = guild.members.me?.roles.highest;
-            if (role.position >= botHighestRole?.position) {
-                throw createError(
-                    'Role too high',
-                    ErrorTypes.VALIDATION,
-                    "Can't set roles higher than my highest role.",
-                    { key, roleId, rolePosition: role.position }
-                );
+
+            for (const entry of [value].flat()) {
+                const roleId = typeof entry === 'string' ? entry : entry.id;
+                const role = guild.roles.cache.get(roleId);
+
+                if (!role) {
+                    throw createError(
+                        'Role not found',
+                        ErrorTypes.VALIDATION,
+                        'The specified role does not exist.',
+                        { key, roleId }
+                    );
+                }
+
+                if (role.position >= botHighestRole?.position) {
+                    throw createError(
+                        'Role too high',
+                        ErrorTypes.VALIDATION,
+                        `Can't set **${role.name}**: it isn't below my highest role.`,
+                        { key, roleId, rolePosition: role.position }
+                    );
+                }
             }
 
             return true;

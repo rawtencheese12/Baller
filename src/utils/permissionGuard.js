@@ -37,12 +37,20 @@ function normalizeRoleId(role) {
   return null;
 }
 
+/**
+ * Configured moderator role IDs. Accepts a list, or the single ID saved by older versions.
+ * @returns {string[]}
+ */
+export function getModeratorRoleIds(modRole) {
+  return [modRole].flat().map(normalizeRoleId).filter(Boolean);
+}
+
 function isModerationCategory(category) {
   return category?.toLowerCase?.() === 'moderation';
 }
 
 /**
- * Whether a member holds the guild-configured moderator role (config wizard modRole).
+ * Whether a member holds any guild-configured moderator role (config wizard modRole).
  * @param {import('discord.js').GuildMember | null | undefined} member
  * @param {object | null | undefined} guildConfig
  * @returns {boolean}
@@ -52,9 +60,7 @@ export function memberHasConfiguredModeratorRole(member, guildConfig) {
     return false;
   }
 
-  const modRoleId = normalizeRoleId(guildConfig.modRole);
-
-  return Boolean(modRoleId && member.roles.cache.has(modRoleId));
+  return getModeratorRoleIds(guildConfig.modRole).some((roleId) => member.roles.cache.has(roleId));
 }
 
 /**

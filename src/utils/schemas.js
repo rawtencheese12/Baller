@@ -60,7 +60,7 @@ const VerificationConfigSchema = z
 export const GuildConfigSchema = z
   .object({
     prefix: z.string().optional(),
-    modRole: z.string().nullable().optional(),
+    modRole: z.union([z.string(), z.array(z.string())]).nullable().optional(),
     adminRole: z.string().nullable().optional(),
     logChannelId: z.string().nullable().optional(),
     welcomeChannel: z.string().nullable().optional(),
